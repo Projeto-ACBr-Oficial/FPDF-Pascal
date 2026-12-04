@@ -25,6 +25,10 @@ FPDF is a class which allows to generate PDF files with pure Code, that is to sa
         <UnitName Value="fpdf"/>
       </Item>
       <Item>
+        <Filename Value="..\source\fpdf_ttf.pas"/>
+        <UnitName Value="fpdf_ttf"/>
+      </Item>
+      <Item>
         <Filename Value="..\source\fpdf_ext.pas"/>
         <UnitName Value="fpdf_ext"/>
       </Item>

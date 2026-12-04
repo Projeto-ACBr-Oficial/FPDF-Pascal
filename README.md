@@ -20,7 +20,8 @@ FPDF has other benefits: high level functions. Here is a list of its main featur
    - `<u>underlined</u>`
    - `<a href="http://link.com">text</a>`
    - `<br>`
-- ~~TrueType, Type1 and encoding support~~
+- TrueType embedded with `AddFont` (WinAnsi / cp1252)
+- ~~Type1 and encoding support~~
 - Page compression
 
     (Note: ~~Strike~~ = not implemented in Pascal translation)
