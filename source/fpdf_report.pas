@@ -161,6 +161,8 @@ type
     property DoublePass: boolean read FDoublePass write FDoublePass;
   end;
 
+  { TFPDFEngine }
+
   TFPDFEngine = class
   private
     FReport: TFPDFReport;
@@ -175,6 +177,8 @@ type
     FEndlessHeight: double;
     FBreakPage: boolean;
     FInMargins: boolean;
+    FRejectedBand: TFPDFBand;
+    FRejectedFreeSpace: double;
     function IsAnyOfTypes(ABand: TFPDFBand; ABandTypes: array of TFPDFBandType): boolean;
     function GetBands(APage: TFPDFPage; ABandTypes: array of TFPDFBandType): TFPDFBandArray;
     function IsMiddleOrReportFooterBand(ABand: TFPDFBand): boolean;
@@ -194,11 +198,12 @@ type
     procedure DrawPage(APage: TFPDFPage);
     procedure DrawMarginBands(APage: TFPDFPage);
     procedure DrawFirstBands(APage: TFPDFPage);
-    procedure DrawMiddleBands(APage: TFPDFPage);
+    function DrawMiddleBands(APage: TFPDFPage): boolean;
     procedure DrawLastBands(APage: TFPDFPage);
     procedure DrawBands(APage: TFPDFPage; ABandType: TFPDFBandType); overload;
     procedure DrawBands(APage: TFPDFPage; ABandTypes: array of TFPDFBandType); overload;
-    procedure DrawBand(APage: TFPDFPage; ABand: TFPDFBand);
+    function DrawBand(APage: TFPDFPage; ABand: TFPDFBand): boolean;
+    function BandTypeName(ABandType: TFPDFBandType): string;
   private
     procedure NotifyReportStart;
     procedure NotifyReportEnd;
@@ -911,7 +916,7 @@ begin
   inherited;
 end;
 
-procedure TFPDFEngine.DrawBand(APage: TFPDFPage; ABand: TFPDFBand);
+function TFPDFEngine.DrawBand(APage: TFPDFPage; ABand: TFPDFBand): boolean;
 var
   PreviousX, PreviousY, UsedSpace, ReservedSpace: double;
   PDFWrapper: TFPDFWrapper;
@@ -919,12 +924,19 @@ var
   CurrentBandIndex: integer;
   I: integer;
 begin
+  Result := False;
+
   if (ABand.BandType = btReportHeader) and (FPDF.page > 1) then
     Exit;
 
   if IsMiddleOrReportFooterBand(ABand) and (FFreeSpace < ABand.Height) and
     not FReport.HasEndlessPage then
   begin
+    // Capture the state at the moment of the rejection: DrawLastBands
+    // subtracts the footer heights from FFreeSpace again before any
+    // diagnostic in DrawPage could read it.
+    FRejectedBand := ABand;
+    FRejectedFreeSpace := FFreeSpace;
     FBreakPage := True;
     Exit;
   end;
@@ -982,6 +994,7 @@ begin
     Args.SetReservedSpace(ReservedSpace);
 
     ABand.DoDraw(Args);
+    Result := True;
 
     if not FInMargins then
     begin
@@ -1003,6 +1016,25 @@ begin
     end;
   finally
     Args.Free;
+  end;
+end;
+
+function TFPDFEngine.BandTypeName(ABandType: TFPDFBandType): string;
+begin
+  case ABandType of
+    btLeftMargin:   Result := 'btLeftMargin';
+    btTopMargin:    Result := 'btTopMargin';
+    btRightMargin:  Result := 'btRightMargin';
+    btBottomMargin: Result := 'btBottomMargin';
+    btData:         Result := 'btData';
+    btReportHeader: Result := 'btReportHeader';
+    btPageHeader:   Result := 'btPageHeader';
+    btReportFooter: Result := 'btReportFooter';
+    btPageFooter:   Result := 'btPageFooter';
+    btWatermark:    Result := 'btWatermark';
+    btOverlay:      Result := 'btOverlay';
+  else
+    Result := 'band #' + IntToStr(Ord(ABandType));
   end;
 end;
 
@@ -1078,12 +1110,14 @@ begin
   end;
 end;
 
-procedure TFPDFEngine.DrawMiddleBands(APage: TFPDFPage);
+function TFPDFEngine.DrawMiddleBands(APage: TFPDFPage): boolean;
 var
   Band: TFPDFBand;
   Bands : TFPDFBandArray;
   I: Integer;
+  Handled: boolean;
 begin
+  Result := False;
   // Calculate free space
   {for Band in GetBands(APage, cLastBands) do
   begin
@@ -1102,12 +1136,26 @@ begin
   while FActiveMiddleBands.Count > 0 do
   begin
     Band := FActiveMiddleBands[0];
-    DrawBand(APage, Band);
+    Handled := DrawBand(APage, Band);
+    Result := Result or Handled;
+
     if FBreakPage then
     begin
       FBreakPage := False;
       Break;
     end;
+
+    // The band handler was not called, the band was not removed from the
+    // pending list and no page break was requested. Nothing in the engine
+    // or in the report changed, so the next iteration would repeat this
+    // one exactly.
+    if not Handled and (FActiveMiddleBands.Count > 0) and
+      (FActiveMiddleBands[0] = Band) then
+      raise EFPDFReportException.CreateFmt(
+        'Band %s was skipped without being removed from the pending list '+
+        'and without requesting a page break on page %d. Aborting to avoid '+
+        'an infinite loop.',
+        [BandTypeName(Band.BandType), FPDF.PageNo]);
   end;
 end;
 
@@ -1117,14 +1165,40 @@ begin
 end;
 
 procedure TFPDFEngine.DrawPage(APage: TFPDFPage);
+var
+  Progress: boolean;
 begin
   repeat
+    FRejectedBand := nil;
     StartNewPage(APage);
     // Draw bands
     DrawFirstBands(APage);
-    DrawMiddleBands(APage);
+    Progress := DrawMiddleBands(APage);
     DrawLastBands(APage);
     DrawBands(APage, btOverlay);
+
+    // A whole page went by without a single middle band being handled.
+    // StartNewPage always restores the same FFreeSpace and the page headers
+    // repeat, so the next page would reach the exact same state: the band
+    // can never be placed. Checked from page 2 on, because btReportHeader
+    // is printed on the first page only and the second one may therefore
+    // have more free space.
+    if (FActiveMiddleBands.Count > 0)
+      and (not Progress) and (FPDF.PageNo > 1) then
+    begin
+      if FRejectedBand <> nil then
+        raise EFPDFReportException.CreateFmt(
+          'Band %s is %.2f high and does not fit in the %.2f available on an '+
+          'otherwise empty page. No progress was made on page %d; aborting '+
+          'to avoid an infinite page loop.',
+          [BandTypeName(FRejectedBand.BandType), FRejectedBand.Height,
+            FRejectedFreeSpace, FPDF.PageNo])
+      else
+        raise EFPDFReportException.CreateFmt(
+          'No middle band could be drawn on page %d and %d band(s) are still '+
+          'pending; aborting to avoid an infinite page loop.',
+          [FPDF.PageNo, FActiveMiddleBands.Count]);
+    end;
   until FActiveMiddleBands.Count = 0;
 end;
 
