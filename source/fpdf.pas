@@ -54,7 +54,8 @@ uses
   {$Else}
    Contnrs,
   {$IfEnd}
-  SysUtils;
+  SysUtils,
+  fpdf_ttf;
 
 const
   FPDF_VERSION = '1.85';
@@ -126,6 +127,9 @@ type
     fut: Double;
     fsubsetted: Boolean;
     fdiff: String;
+    fdesc: String;
+    fdata: AnsiString;
+    ffileN: Integer;
     procedure SetFontName(AValue: String);
     procedure SetName(AValue: String);
   public
@@ -143,6 +147,9 @@ type
     property uv2: TFPDFFontInfo read fuv2 write fuv2;
     property subsetted: Boolean read fsubsetted write fsubsetted;
     property diff: String read fdiff write fdiff;
+    property desc: String read fdesc write fdesc;
+    property data: AnsiString read fdata write fdata;
+    property fileN: Integer read ffileN write ffileN;
   end;
 
   { TFPDFFonts }
@@ -295,6 +302,7 @@ type
     procedure _putlinks(const APage: Integer);
     procedure _putpage(const APage: Integer);
     procedure _putpages;
+    procedure _putfontfile(AFont: TFPDFFont);
     procedure _putfonts;
     function _tounicodecmap(uv1, uv2: TFPDFFontInfo): String;
     procedure _putimages;
@@ -468,6 +476,9 @@ begin
   fenc := encCP1252;
   fsubsetted := False;
   fdiff := '';
+  fdesc := '';
+  fdata := '';
+  ffileN := 0;
   fill(fcw, 600);
   fill(fuv1, -1);
   fill(fuv2, -1);
@@ -1127,30 +1138,65 @@ begin
 end;
 
 procedure TFPDF.AddFont(AFamily: String; AStyle: String; AFile: String);
+var
+  vFamily, vStyle, vStyleName, vFontName, vPath: String;
+  vInfo: TFPDFTTFInfo;
+  vCW: TFPDFFontInfo;
+  vUV1, vUV2: TFPDFFontInfo;
+  oFont: TFPDFFont;
+  i: Integer;
 begin
-(* //TODO
-	// Add a TrueType, OpenType or Type1 font
-	$family = strtolower($family);
-	if($file=='')
-		$file = str_replace(' ','',$family).strtolower($style).'.php';
-	$style = strtoupper($style);
-	if($style=='IB')
-		$style = 'BI';
-	$fontkey = $family.$style;
-	if(isset($this->UsedFonts[$fontkey]))
-		return;
-	$info = $this->_loadfont($file);
-	$info['i'] = count($this->UsedFonts)+1;
-	if(!empty($info['file']))
-	{
-		// Embedded font
-		if($info['type']=='TrueType')
-			$this->FontFiles[$info['file']] = array('length1'=>$info['originalsize']);
-		else
-			$this->FontFiles[$info['file']] = array('length1'=>$info['size1'], 'length2'=>$info['size2']);
-	}
-	$this->UsedFonts[$fontkey] = $info;
-*)
+  // Add a TrueType font, embedded in the PDF
+  vFamily := LowerCase(AFamily);
+  vStyle := UpperCase(AStyle);
+  if (vStyle = 'IB') then
+  begin
+    vStyle := 'BI';
+  end;
+  vStyleName := IfThen(pos('B', vStyle) > 0, 'Bold', '') + IfThen(pos('I', vStyle) > 0, 'Oblique', '');
+  vFontName := vFamily + IfThen(vStyleName <> '', '-', '') + vStyleName;
+
+  if (Self.Fonts.Font[vFontName] <> Nil) then
+  begin
+    Exit;
+  end;
+
+  if (AFile = '') then
+  begin
+    Error('Font file not informed: ' + vFontName);
+  end;
+
+  vPath := AFile;
+  if (ExtractFilePath(AFile) = '') then
+  begin
+    vPath := Self.fontpath + AFile;
+  end;
+
+  try
+    FPDFTTFLoadFile(vPath, vInfo);
+  except
+    on E: Exception do
+    begin
+      Error('Could not load font file ' + vPath + ': ' + E.Message, E);
+    end;
+  end;
+
+  for i := 0 to 255 do
+  begin
+    vCW[i] := vInfo.Widths[i];
+    vUV1[i] := vInfo.Unicodes[i];
+    vUV2[i] := -1;
+  end;
+
+  oFont := Self.Fonts.New;
+  oFont.FontType := ftTrueType;
+  oFont.FontName := vFontName;
+  oFont.Name := vInfo.PSName;
+  oFont.cw := vCW;
+  oFont.uv1 := vUV1;
+  oFont.uv2 := vUV2;
+  oFont.desc := vInfo.Desc;
+  oFont.data := vInfo.FileData;
 end;
 
 procedure TFPDF.SetFont(const AFamily: String; const AStyle: String; ASize: Double);
@@ -1180,9 +1226,6 @@ begin
   if (ASize = 0) then
     ASize := Self.FontSizePt;
 
-  if (vFamily = 'arial') then
-    vFamily := 'helvetica';
-
   if ((vFamily='symbol') or (vFamily='zapfdingbats')) then
     vStyle := '';
 
@@ -1194,6 +1237,13 @@ begin
   vStyleName := IfThen(pos('B',vStyle) > 0, 'Bold', '') + IfThen(pos('I',vStyle) > 0, 'Oblique', '');
   vFontName := vFamily + IfThen(vStyleName<>'','-','') + vStyleName;
   oFont := Fonts.Font[vFontName];
+
+  if ((oFont = Nil) and (vFamily = 'arial')) then
+  begin
+    vFamily := 'helvetica';
+    vFontName := 'helvetica' + IfThen(vStyleName<>'','-','') + vStyleName;
+    oFont := Fonts.Font[vFontName];
+  end;
 
   if (oFont = Nil) then
     Error('Undefined font: '+vFontName);
@@ -3025,6 +3075,31 @@ begin
   _put('endobj');
 end;
 
+procedure TFPDF._putfontfile(AFont: TFPDFFont);
+var
+  d: AnsiString;
+  entries: String;
+begin
+  // Font program of an embedded TrueType font (FontFile2)
+  if Self.compress then
+  begin
+    entries := '/Filter /FlateDecode ';
+    d := gzcompress(AFont.data);
+  end
+  else
+  begin
+    entries := '';
+    d := AFont.data;
+  end;
+
+  entries := entries + '/Length1 ' + IntToStr(Length(AFont.data)) + ' /Length ' + IntToStr(Length(d));
+  _newobj();
+  AFont.fileN := Self.n;
+  _put('<<' + entries + '>>');
+  _putstream(d);
+  _put('endobj');
+end;
+
 procedure TFPDF._putfonts;
 var
   LenFonts, i, j: Integer;
@@ -3033,30 +3108,6 @@ var
   FontType: TFPDFFontType;
   cw: TFPDFFontInfo;
 begin
-  (* //TODO
-  foreach($this->FontFiles as $file=>$info)
-  {
-    // Font file embedding
-    $this->_newobj();
-    $this->FontFiles[$file]['n'] = $this->n;
-    $font = file_get_contents($this->fontpath.$file,true);
-    if(!$font)
-	    $this->Error('Font file not found: '.$file);
-    $compressed = (substr($file,-2)=='.z');
-    if(!$compressed && isset($info['length2']))
-	    $font = substr($font,6,$info['length1']).substr($font,6+$info['length1']+6,$info['length2']);
-    $this->_put('<</Length '.strlen($font));
-    if($compressed)
-	    $this->_put('/Filter /FlateDecode');
-    $this->_put('/Length1 '.$info['length1']);
-    if(isset($info['length2']))
-	    $this->_put('/Length2 '.$info['length2'].' /Length3 0');
-    $this->_put('>>');
-    $this->_putstream($font);
-    $this->_put('endobj');
-  }
-  *)
-
   LenFonts := Length(Self.UsedFonts);
   for i := 0 to LenFonts-1 do
   begin
@@ -3088,6 +3139,12 @@ begin
         _putstreamobject(cmap);
         cmaps.Values[cmapkey] := IntToStr(Self.n);
       end;
+    end;
+
+    // Font file (TrueType only), before the font object
+    if (Font.FontType = ftTrueType) then
+    begin
+      _putfontfile(Font);
     end;
 
     // Font object
@@ -3147,13 +3204,11 @@ begin
 
       // Descriptor
       _newobj();
-      s := '<</Type /FontDescriptor /FontName /'+FontName;
-      (* //TODO
-      foreach($font['desc'] as $k=>$v)
-	      $s .= ' /'.$k.' '.$v;
-      if(!empty($font['file']))
-	      $s .= ' /FontFile'.($type=='Type1' ? '' : '2').' '.$this->FontFiles[$font['file']]['n'].' 0 R';
-      *)
+      s := '<</Type /FontDescriptor /FontName /'+FontName+' '+Font.desc;
+      if (FontType = ftTrueType) then
+      begin
+        s := s + ' /FontFile2 '+IntToStr(Font.fileN)+' 0 R';
+      end;
       _put(s+'>>');
       _put('endobj');
     end;
